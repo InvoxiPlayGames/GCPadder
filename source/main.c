@@ -4,6 +4,8 @@
 #include <network.h>
 #include <wiiuse/wpad.h>
 #include <string.h>
+#include <unistd.h>
+#include <poll.h>
 
 static void *xfb = NULL;
 static GXRModeObj *rmode = NULL;
@@ -48,10 +50,35 @@ struct NETPADData {
 
 struct NETPADData old;
 
+static void stop_rumble(void) {
+	PAD_ControlMotor(0, PAD_MOTOR_STOP);
+}
+
+// 1 byte from the PC: 0 = motor off, anything else = on
+static void poll_pc(void) {
+	static int timer = 0;
+	struct pollsd p = { .socket = sock, .events = POLLIN };
+	if (net_poll(&p, 1, 0) > 0 && (p.revents & POLLIN)) {
+		u8 msg[16];
+		struct sockaddr_in from;
+		u32 len = sizeof(from);
+		s32 n = net_recvfrom(sock, msg, sizeof(msg), 0, (struct sockaddr *)&from, &len);
+		if (n == 1) {
+			timer = msg[0] ? 100 : 0;
+			PAD_ControlMotor(0, msg[0] ? PAD_MOTOR_RUMBLE : PAD_MOTOR_STOP);
+		} else if (n == 4 && memcmp(msg, "\x09\xAD\x09\xAD", 4) == 0) {
+			connected = from; // PC driver was restarted
+		}
+	}
+	// stop if the PC goes quiet (at least 0.5 s)
+	if (timer > 0 && --timer == 0) stop_rumble();
+}
+
 int main(int argc, char **argv) {
 	VIDEO_Init();
 	WPAD_Init();
 	PAD_Init();
+	atexit(stop_rumble);
 	rmode = VIDEO_GetPreferredMode(NULL);
 	xfb = MEM_K0_TO_K1(SYS_AllocateFramebuffer(rmode));
 	console_init(xfb,20,20,rmode->fbWidth,rmode->xfbHeight,rmode->fbWidth*VI_DISPLAY_PIX_SZ);
@@ -161,6 +188,7 @@ int main(int argc, char **argv) {
 		if (selectedoutput < 2 || loopis == 255 || memcmp(&paddata, &old, 8) != 0) send_buffer(&paddata, sizeof(paddata));
 		old = paddata;
 		loopis++;
+		if (selectedoutput == 2) poll_pc();
 		usleep(5000);
 	};
 
